@@ -429,3 +429,28 @@ async def test_async_remove_entry_hub(
         dr, mock_config_entry_hub.entry_id
     )
     assert len(devices_after) == 0
+
+
+async def test_scene_device_identifiers(
+    hass: HomeAssistant, mock_config_entry_hub: MockConfigEntry, mock_scene_entities
+):
+    """Migrate legacy devices in place and register new scenes with domain pairs."""
+    entry_id = mock_config_entry_hub.entry_id
+    registry = device_registry.async_get(hass)
+    legacy = registry.async_get_or_create(
+        config_entry_id=entry_id, identifiers={("1001",)}, name="Test Scene 1"
+    )
+    registry.async_update_device(legacy.id, name_by_user="Movie night")
+
+    assert await hass.config_entries.async_setup(entry_id)
+    await hass.async_block_till_done()
+
+    devices = device_registry.async_entries_for_config_entry(registry, entry_id)
+    assert len(devices) == 2
+    assert {frozenset(device.identifiers) for device in devices} == {
+        frozenset({(DOMAIN, "1001")}),
+        frozenset({(DOMAIN, "1002")}),
+    }
+    migrated = registry.async_get(legacy.id)
+    assert migrated.identifiers == {(DOMAIN, "1001")}
+    assert migrated.name_by_user == "Movie night"

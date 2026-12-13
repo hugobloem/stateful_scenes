@@ -222,7 +222,7 @@ class StatefulSceneOffSelect(SelectEntity, RestoreEntity):
     def device_info(self) -> DeviceInfo:
         """Return device info."""
         return DeviceInfo(
-            identifiers={(self._scene.id,)},
+            identifiers={(DOMAIN, self._scene.id)},
             name=self._scene.name,
             manufacturer=DEVICE_INFO_MANUFACTURER,
             suggested_area=self._scene.area_id,

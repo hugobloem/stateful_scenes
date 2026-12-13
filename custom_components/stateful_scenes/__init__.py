@@ -11,6 +11,7 @@ import yaml
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry
 
 from .const import (
     CONF_ENABLE_DISCOVERY,
@@ -53,10 +54,23 @@ def _get_registered_scene_ids(hass: HomeAssistant, exclude_entry_id: str) -> set
     return scene_ids
 
 
+def _migrate_device_identifiers(hass: HomeAssistant, entry_id: str) -> None:
+    """Replace legacy (scene_id,) identifiers before entities register devices."""
+    registry = device_registry.async_get(hass)
+    for device in device_registry.async_entries_for_config_entry(registry, entry_id):
+        identifiers = {
+            (DOMAIN, identifier[0]) if len(identifier) == 1 else identifier
+            for identifier in device.identifiers
+        }
+        if identifiers != device.identifiers:
+            registry.async_update_device(device.id, new_identifiers=identifiers)
+
+
 # https://developers.home-assistant.io/docs/config_entries_index/#setting-up-an-entry
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up this integration using UI."""
     hass.data.setdefault(DOMAIN, {})
+    _migrate_device_identifiers(hass, entry.entry_id)
     is_hub = entry.data.get("hub", None)
 
     if is_hub is None:
@@ -136,7 +150,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Handle removal of an entry."""
-    from homeassistant.helpers import entity_registry, device_registry
+    from homeassistant.helpers import entity_registry
 
     er = entity_registry.async_get(hass)
     dr = device_registry.async_get(hass)

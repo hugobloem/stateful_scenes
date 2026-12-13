@@ -60,7 +60,7 @@ class RecaptureSceneButton(ButtonEntity):
         self._scene = scene
         self._attr_unique_id = f"{scene.id}_recapture"
         self._attr_device_info = DeviceInfo(
-            identifiers={(self._scene.id,)},
+            identifiers={(DOMAIN, self._scene.id)},
             name=self._scene.name,
             manufacturer=DEVICE_INFO_MANUFACTURER,
             suggested_area=self._scene.area_id,

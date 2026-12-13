@@ -92,7 +92,7 @@ class TransitionNumber(RestoreNumber):
     def device_info(self) -> DeviceInfo | None:
         """Return the device info."""
         return DeviceInfo(
-            identifiers={(self._scene.id,)},
+            identifiers={(DOMAIN, self._scene.id)},
             name=self._scene.name,
             manufacturer=DEVICE_INFO_MANUFACTURER,
             suggested_area=self._scene.area_id,
@@ -154,7 +154,7 @@ class DebounceTime(RestoreNumber):
     def device_info(self) -> DeviceInfo | None:
         """Return the device info."""
         return DeviceInfo(
-            identifiers={(self._scene.id,)},
+            identifiers={(DOMAIN, self._scene.id)},
             name=self._scene.name,
             manufacturer=DEVICE_INFO_MANUFACTURER,
         )
@@ -215,7 +215,7 @@ class Tolerance(RestoreNumber):
     def device_info(self) -> DeviceInfo | None:
         """Return the device info."""
         return DeviceInfo(
-            identifiers={(self._scene.id,)},
+            identifiers={(DOMAIN, self._scene.id)},
             name=self._scene.name,
             manufacturer=DEVICE_INFO_MANUFACTURER,
         )
