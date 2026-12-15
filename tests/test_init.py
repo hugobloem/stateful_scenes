@@ -454,3 +454,49 @@ async def test_scene_device_identifiers(
     migrated = registry.async_get(legacy.id)
     assert migrated.identifiers == {(DOMAIN, "1001")}
     assert migrated.name_by_user == "Movie night"
+
+
+async def test_scene_device_identifier_collision(
+    hass: HomeAssistant,
+    mock_config_entry_hub: MockConfigEntry,
+    mock_scene_entities,
+    caplog,
+):
+    """Keep conflicting devices intact and migrate other scenes during setup."""
+    entry_id = mock_config_entry_hub.entry_id
+    registry = device_registry.async_get(hass)
+    legacy = registry.async_get_or_create(
+        config_entry_id=entry_id, identifiers={("1001",)}, name="Legacy scene"
+    )
+    current = registry.async_get_or_create(
+        config_entry_id=entry_id, identifiers={(DOMAIN, "1001")}, name="Current scene"
+    )
+    other = registry.async_get_or_create(
+        config_entry_id=entry_id, identifiers={("1002",)}, name="Other scene"
+    )
+
+    # Devices without entities are removed by orphan cleanup during setup.
+    entities = entity_registry.async_get(hass)
+    for device, platform, unique_id in (
+        (legacy, "switch", "stateful_1001"),
+        (current, "number", "1001_transition_time"),
+        (other, "switch", "stateful_1002"),
+    ):
+        entities.async_get_or_create(
+            domain=platform,
+            platform=DOMAIN,
+            unique_id=unique_id,
+            config_entry=mock_config_entry_hub,
+            device_id=device.id,
+        )
+
+    assert await hass.config_entries.async_setup(entry_id)
+    await hass.async_block_till_done()
+
+    assert registry.async_get(legacy.id).identifiers == {("1001",)}
+    assert registry.async_get(current.id).identifiers == {(DOMAIN, "1001")}
+    assert registry.async_get(other.id).identifiers == {(DOMAIN, "1002")}
+    assert any(
+        record.levelno == logging.WARNING and legacy.id in record.getMessage()
+        for record in caplog.records
+    )

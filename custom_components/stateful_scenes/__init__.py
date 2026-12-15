@@ -62,8 +62,17 @@ def _migrate_device_identifiers(hass: HomeAssistant, entry_id: str) -> None:
             (DOMAIN, identifier[0]) if len(identifier) == 1 else identifier
             for identifier in device.identifiers
         }
-        if identifiers != device.identifiers:
+        if identifiers == device.identifiers:
+            continue
+        try:
             registry.async_update_device(device.id, new_identifiers=identifiers)
+        except device_registry.DeviceIdentifierCollisionError:
+            _LOGGER.warning(
+                "Skipping identifier migration for device %s because another "
+                "device in the same config entry already uses %s",
+                device.id,
+                identifiers,
+            )
 
 
 # https://developers.home-assistant.io/docs/config_entries_index/#setting-up-an-entry
