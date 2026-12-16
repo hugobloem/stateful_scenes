@@ -6,7 +6,7 @@ import logging
 import os
 
 import pytest
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry, entity_registry
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -17,13 +17,14 @@ from custom_components.stateful_scenes import (
 )
 from custom_components.stateful_scenes.const import (
     CONF_SCENE_OVERRIDES,
+    CONF_SCENE_PATH,
     DOMAIN,
     StatefulScenesYamlInvalid,
     StatefulScenesYamlNotFound,
 )
 from custom_components.stateful_scenes.StatefulScenes import Hub, Scene
 
-from .const import MOCK_HUB_DATA
+from .const import MOCK_HUB_DATA, SCENES_YAML_CONTENT
 
 
 async def test_async_setup_entry_hub(
@@ -500,3 +501,74 @@ async def test_scene_device_identifier_collision(
         record.levelno == logging.WARNING and legacy.id in record.getMessage()
         for record in caplog.records
     )
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_overlapping_hubs_keep_registered_owners(
+    hass: HomeAssistant, mock_scenes_yaml, mock_scene_entities, legacy
+):
+    """Each hub keeps its existing scene even if the other hub loads first."""
+    registry = device_registry.async_get(hass)
+    entities = entity_registry.async_get(hass)
+    owners = {}
+    for scene_id in ("1001", "1002"):
+        entry = MockConfigEntry(domain=DOMAIN, data=MOCK_HUB_DATA, title=scene_id)
+        entry.add_to_hass(hass)
+        device = registry.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(scene_id,) if legacy else (DOMAIN, scene_id)},
+            name=scene_id,
+        )
+        switch = entities.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"stateful_{scene_id}",
+            config_entry=entry,
+            device_id=device.id,
+        )
+        owners[scene_id] = (entry, device.id, switch.entity_id)
+
+    assert await hass.config_entries.async_setup(owners["1002"][0].entry_id)
+    await hass.async_block_till_done()
+
+    for scene_id, (entry, device_id, entity_id) in owners.items():
+        assert entry.state is ConfigEntryState.LOADED
+        assert [scene.id for scene in hass.data[DOMAIN][entry.entry_id].scenes] == [
+            scene_id
+        ]
+        assert registry.async_get(device_id).identifiers == {(DOMAIN, scene_id)}
+        assert entities.async_get(entity_id).config_entry_id == entry.entry_id
+        assert entities.async_get(entity_id).device_id == device_id
+        rows = entity_registry.async_entries_for_config_entry(entities, entry.entry_id)
+        assert len(rows) == 9
+        assert {row.device_id for row in rows} == {device_id}
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+async def test_previous_hub_only_reserves_active_scenes(
+    hass: HomeAssistant, mock_config_entry_hub, mock_scene_entities, disabled
+):
+    """A disabled hub or a stale switch must not prevent another hub taking over."""
+    with open(hass.config.path("other.yaml"), "w") as scenes:
+        scenes.write(SCENES_YAML_CONTENT.split("- id: '1002'")[0])
+    previous = MockConfigEntry(
+        domain=DOMAIN,
+        data={**MOCK_HUB_DATA, CONF_SCENE_PATH: "other.yaml"},
+        disabled_by=ConfigEntryDisabler.USER if disabled else None,
+    )
+    previous.add_to_hass(hass)
+    registry = entity_registry.async_get(hass)
+    for scene_id in ("1001", "1002"):
+        registry.async_get_or_create(
+            "switch", DOMAIN, f"stateful_{scene_id}", config_entry=previous
+        )
+
+    assert await hass.config_entries.async_setup(mock_config_entry_hub.entry_id)
+    await hass.async_block_till_done()
+
+    hub = hass.data[DOMAIN][mock_config_entry_hub.entry_id]
+    assert {scene.id for scene in hub.scenes} == (
+        {"1001", "1002"} if disabled else {"1002"}
+    )
+    if not disabled:
+        assert [s.id for s in hass.data[DOMAIN][previous.entry_id].scenes] == ["1001"]

@@ -8,10 +8,10 @@ import os
 import aiofiles
 import yaml
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry
+from homeassistant.helpers import device_registry, entity_registry
 
 from .const import (
     CONF_ENABLE_DISCOVERY,
@@ -54,6 +54,53 @@ def _get_registered_scene_ids(hass: HomeAssistant, exclude_entry_id: str) -> set
     return scene_ids
 
 
+async def _async_reserved_scene_ids(
+    hass: HomeAssistant, entry: ConfigEntry, scene_ids: set[str]
+) -> set[str]:
+    """Keep scenes on their previous hub even when it starts later."""
+    registry = entity_registry.async_get(hass)
+    reserved: set[str] = set()
+    switches = {f"stateful_{scene_id}": scene_id for scene_id in scene_ids}
+    by_path = {entry.data[CONF_SCENE_PATH]: scene_ids}
+    for owner in hass.config_entries.async_entries(DOMAIN, include_disabled=False):
+        path = owner.data.get(CONF_SCENE_PATH)
+        if (
+            not path
+            or owner.entry_id == entry.entry_id
+            or owner.state
+            not in (
+                ConfigEntryState.NOT_LOADED,
+                ConfigEntryState.SETUP_IN_PROGRESS,
+            )
+        ):
+            continue
+
+        # The primary switch has a stable unique ID independent of the device ID.
+        owned = {
+            switches[row.unique_id]
+            for row in entity_registry.async_entries_for_config_entry(
+                registry, owner.entry_id
+            )
+            if row.domain == "switch" and row.unique_id in switches
+        }
+        if not owned:
+            continue
+
+        # Ignore stale registry rows for scenes removed from the previous file.
+        if path not in by_path:
+            try:
+                configs = await load_scenes_file(hass, path)
+                by_path[path] = {
+                    f"{config['id']}_learned" if config.get("learn") else config["id"]
+                    for config in configs
+                    if isinstance(config, dict) and "id" in config
+                }
+            except (StatefulScenesYamlInvalid, StatefulScenesYamlNotFound, TypeError):
+                by_path[path] = set()
+        reserved.update(owned & by_path[path])
+    return reserved
+
+
 def _migrate_device_identifiers(hass: HomeAssistant, entry_id: str) -> None:
     """Replace legacy (scene_id,) identifiers before entities register devices."""
     registry = device_registry.async_get(hass)
@@ -69,7 +116,7 @@ def _migrate_device_identifiers(hass: HomeAssistant, entry_id: str) -> None:
         except device_registry.DeviceIdentifierCollisionError:
             _LOGGER.warning(
                 "Skipping identifier migration for device %s because another "
-                "device in the same config entry already uses %s",
+                "device already uses %s",
                 device.id,
                 identifiers,
             )
@@ -99,22 +146,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             config_entry=entry,
         )
 
-        # Scenes still in the file are not orphans, even when another entry
-        # claimed them first below: which entry wins can change between
-        # restarts, and this one may still own their registry rows.
+        # Skipped scenes are still valid for orphan cleanup.
         valid_scene_ids = {scene.id for scene in hub.scenes}
 
-        # Skip scenes whose id is already claimed by another loaded config
-        # entry (e.g. a second Hub pointing at an overlapping scenes file)
-        # to avoid registering entities with duplicate unique_ids (#209).
-        registered_scene_ids = _get_registered_scene_ids(hass, entry.entry_id)
+        # Recheck loaded entries after any file reads to prevent duplicate IDs (#209).
+        registered_scene_ids = await _async_reserved_scene_ids(hass, entry, valid_scene_ids)
+        registered_scene_ids.update(_get_registered_scene_ids(hass, entry.entry_id))
         duplicate_scenes = [
             scene for scene in hub.scenes if scene.id in registered_scene_ids
         ]
         for scene in duplicate_scenes:
             _LOGGER.warning(
-                "Scene '%s' (id: %s) is already registered by another "
-                "Stateful Scenes config entry; skipping to avoid duplicate "
+                "Scene '%s' (id: %s) belongs to another "
+                "Stateful Scenes config entry, skipping to avoid duplicate "
                 "entities",
                 scene.name,
                 scene.id,
@@ -159,8 +203,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Handle removal of an entry."""
-    from homeassistant.helpers import entity_registry
-
     er = entity_registry.async_get(hass)
     dr = device_registry.async_get(hass)
 
