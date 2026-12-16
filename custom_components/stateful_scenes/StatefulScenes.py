@@ -36,6 +36,11 @@ from .helpers import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def scene_identifier(scene_id: str, learn: bool) -> str:
+    """Keep learned scenes distinct from regular scenes with the same base ID."""
+    return f"{scene_id}_learned" if learn else scene_id
+
+
 def area_name(hass: HomeAssistant, entity_id: str | None) -> str | None:
     """Get area name from entity_id."""
     if entity_id is None:
@@ -194,9 +199,7 @@ class Scene:
     @property
     def id(self) -> str:
         """Return the id of the scene."""
-        if self.learn:
-            return self._id + "_learned"  # avoids non-unique id during testing
-        return self._id
+        return scene_identifier(self._id, self.learn)
 
     @property
     def area_id(self) -> str:

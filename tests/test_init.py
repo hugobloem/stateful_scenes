@@ -6,24 +6,26 @@ import logging
 import os
 
 import pytest
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntryDisabler, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry, entity_registry
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.stateful_scenes import (
+    _async_reserved_scene_ids,
     async_remove_entry,
     load_scenes_file,
 )
 from custom_components.stateful_scenes.const import (
     CONF_SCENE_OVERRIDES,
+    CONF_SCENE_PATH,
     DOMAIN,
     StatefulScenesYamlInvalid,
     StatefulScenesYamlNotFound,
 )
 from custom_components.stateful_scenes.StatefulScenes import Hub, Scene
 
-from .const import MOCK_HUB_DATA
+from .const import MOCK_HUB_DATA, SCENES_YAML_CONTENT
 
 
 async def test_async_setup_entry_hub(
@@ -429,3 +431,176 @@ async def test_async_remove_entry_hub(
         dr, mock_config_entry_hub.entry_id
     )
     assert len(devices_after) == 0
+
+
+async def test_scene_device_identifiers(
+    hass: HomeAssistant, mock_config_entry_hub: MockConfigEntry, mock_scene_entities
+):
+    """Migrate legacy devices in place and register new scenes with domain pairs."""
+    entry_id = mock_config_entry_hub.entry_id
+    registry = device_registry.async_get(hass)
+    legacy = registry.async_get_or_create(
+        config_entry_id=entry_id, identifiers={("1001",)}, name="Test Scene 1"
+    )
+    registry.async_update_device(legacy.id, name_by_user="Movie night")
+
+    assert await hass.config_entries.async_setup(entry_id)
+    await hass.async_block_till_done()
+
+    devices = device_registry.async_entries_for_config_entry(registry, entry_id)
+    assert len(devices) == 2
+    assert {frozenset(device.identifiers) for device in devices} == {
+        frozenset({(DOMAIN, "1001")}),
+        frozenset({(DOMAIN, "1002")}),
+    }
+    migrated = registry.async_get(legacy.id)
+    assert migrated.identifiers == {(DOMAIN, "1001")}
+    assert migrated.name_by_user == "Movie night"
+
+
+async def test_scene_device_identifier_collision(
+    hass: HomeAssistant,
+    mock_config_entry_hub: MockConfigEntry,
+    mock_scene_entities,
+    caplog,
+):
+    """Keep conflicting devices intact and migrate other scenes during setup."""
+    entry_id = mock_config_entry_hub.entry_id
+    registry = device_registry.async_get(hass)
+    legacy = registry.async_get_or_create(
+        config_entry_id=entry_id, identifiers={("1001",)}, name="Legacy scene"
+    )
+    current = registry.async_get_or_create(
+        config_entry_id=entry_id, identifiers={(DOMAIN, "1001")}, name="Current scene"
+    )
+    other = registry.async_get_or_create(
+        config_entry_id=entry_id, identifiers={("1002",)}, name="Other scene"
+    )
+
+    # Devices without entities are removed by orphan cleanup during setup.
+    entities = entity_registry.async_get(hass)
+    for device, platform, unique_id in (
+        (legacy, "switch", "stateful_1001"),
+        (current, "number", "1001_transition_time"),
+        (other, "switch", "stateful_1002"),
+    ):
+        entities.async_get_or_create(
+            domain=platform,
+            platform=DOMAIN,
+            unique_id=unique_id,
+            config_entry=mock_config_entry_hub,
+            device_id=device.id,
+        )
+
+    assert await hass.config_entries.async_setup(entry_id)
+    await hass.async_block_till_done()
+
+    assert registry.async_get(legacy.id).identifiers == {("1001",)}
+    assert registry.async_get(current.id).identifiers == {(DOMAIN, "1001")}
+    assert registry.async_get(other.id).identifiers == {(DOMAIN, "1002")}
+    assert any(
+        record.levelno == logging.WARNING and legacy.id in record.getMessage()
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_overlapping_hubs_keep_registered_owners(
+    hass: HomeAssistant, mock_scenes_yaml, mock_scene_entities, legacy
+):
+    """Each hub keeps its existing scene even if the other hub loads first."""
+    registry = device_registry.async_get(hass)
+    entities = entity_registry.async_get(hass)
+    owners = {}
+    for scene_id in ("1001", "1002"):
+        entry = MockConfigEntry(domain=DOMAIN, data=MOCK_HUB_DATA, title=scene_id)
+        entry.add_to_hass(hass)
+        device = registry.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(scene_id,) if legacy else (DOMAIN, scene_id)},
+            name=scene_id,
+        )
+        switch = entities.async_get_or_create(
+            "switch",
+            DOMAIN,
+            f"stateful_{scene_id}",
+            config_entry=entry,
+            device_id=device.id,
+        )
+        owners[scene_id] = (entry, device.id, switch.entity_id)
+
+    assert await hass.config_entries.async_setup(owners["1002"][0].entry_id)
+    await hass.async_block_till_done()
+
+    for scene_id, (entry, device_id, entity_id) in owners.items():
+        assert entry.state is ConfigEntryState.LOADED
+        assert [scene.id for scene in hass.data[DOMAIN][entry.entry_id].scenes] == [
+            scene_id
+        ]
+        assert registry.async_get(device_id).identifiers == {(DOMAIN, scene_id)}
+        assert entities.async_get(entity_id).config_entry_id == entry.entry_id
+        assert entities.async_get(entity_id).device_id == device_id
+        rows = entity_registry.async_entries_for_config_entry(entities, entry.entry_id)
+        assert len(rows) == 9
+        assert {row.device_id for row in rows} == {device_id}
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+async def test_previous_hub_only_reserves_active_scenes(
+    hass: HomeAssistant, mock_config_entry_hub, mock_scene_entities, disabled
+):
+    """A disabled hub or a stale switch must not prevent another hub taking over."""
+    with open(hass.config.path("other.yaml"), "w") as scenes:
+        scenes.write(SCENES_YAML_CONTENT.split("- id: '1002'")[0])
+    previous = MockConfigEntry(
+        domain=DOMAIN,
+        data={**MOCK_HUB_DATA, CONF_SCENE_PATH: "other.yaml"},
+        disabled_by=ConfigEntryDisabler.USER if disabled else None,
+    )
+    previous.add_to_hass(hass)
+    registry = entity_registry.async_get(hass)
+    for scene_id in ("1001", "1002"):
+        registry.async_get_or_create(
+            "switch", DOMAIN, f"stateful_{scene_id}", config_entry=previous
+        )
+
+    assert await hass.config_entries.async_setup(mock_config_entry_hub.entry_id)
+    await hass.async_block_till_done()
+
+    hub = hass.data[DOMAIN][mock_config_entry_hub.entry_id]
+    assert {scene.id for scene in hub.scenes} == (
+        {"1001", "1002"} if disabled else {"1002"}
+    )
+    if not disabled:
+        assert [s.id for s in hass.data[DOMAIN][previous.entry_id].scenes] == ["1001"]
+
+
+async def test_learned_scene_reservation_matches_runtime_id(
+    hass: HomeAssistant, mock_config_entry_hub, mock_scene_entities
+):
+    """A pending hub reserves only the learned variant from its own YAML file."""
+    with open(hass.config.path("learned.yaml"), "w") as scenes:
+        scenes.write(
+            SCENES_YAML_CONTENT.replace(
+                "  name: Test Scene 1", "  learn: true\n  name: Test Scene 1"
+            )
+        )
+    owner = MockConfigEntry(
+        domain=DOMAIN,
+        data={**MOCK_HUB_DATA, CONF_SCENE_PATH: "learned.yaml"},
+    )
+    owner.add_to_hass(hass)
+    registry = entity_registry.async_get(hass)
+    for scene_id in ("1001", "1001_learned"):
+        registry.async_get_or_create(
+            "switch", DOMAIN, f"stateful_{scene_id}", config_entry=owner
+        )
+
+    reserved = await _async_reserved_scene_ids(
+        hass, mock_config_entry_hub, {"1001", "1001_learned"}
+    )
+    assert reserved == {"1001_learned"}
+
+    assert await hass.config_entries.async_setup(owner.entry_id)
+    await hass.async_block_till_done()
+    assert reserved <= {scene.id for scene in hass.data[DOMAIN][owner.entry_id].scenes}
