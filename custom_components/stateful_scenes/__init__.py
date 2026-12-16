@@ -23,7 +23,7 @@ from .const import (
     StatefulScenesYamlNotFound,
 )
 from .discovery import DiscoveryManager
-from .StatefulScenes import Hub, Scene
+from .StatefulScenes import Hub, Scene, scene_identifier
 from .helpers import async_cleanup_orphaned_entities
 
 _LOGGER = logging.getLogger(__name__)
@@ -91,7 +91,7 @@ async def _async_reserved_scene_ids(
             try:
                 configs = await load_scenes_file(hass, path)
                 by_path[path] = {
-                    f"{config['id']}_learned" if config.get("learn") else config["id"]
+                    scene_identifier(config["id"], config.get("learn", False))
                     for config in configs
                     if isinstance(config, dict) and "id" in config
                 }

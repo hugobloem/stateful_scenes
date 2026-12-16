@@ -12,6 +12,7 @@ from homeassistant.helpers import device_registry, entity_registry
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.stateful_scenes import (
+    _async_reserved_scene_ids,
     async_remove_entry,
     load_scenes_file,
 )
@@ -572,3 +573,34 @@ async def test_previous_hub_only_reserves_active_scenes(
     )
     if not disabled:
         assert [s.id for s in hass.data[DOMAIN][previous.entry_id].scenes] == ["1001"]
+
+
+async def test_learned_scene_reservation_matches_runtime_id(
+    hass: HomeAssistant, mock_config_entry_hub, mock_scene_entities
+):
+    """A pending hub reserves only the learned variant from its own YAML file."""
+    with open(hass.config.path("learned.yaml"), "w") as scenes:
+        scenes.write(
+            SCENES_YAML_CONTENT.replace(
+                "  name: Test Scene 1", "  learn: true\n  name: Test Scene 1"
+            )
+        )
+    owner = MockConfigEntry(
+        domain=DOMAIN,
+        data={**MOCK_HUB_DATA, CONF_SCENE_PATH: "learned.yaml"},
+    )
+    owner.add_to_hass(hass)
+    registry = entity_registry.async_get(hass)
+    for scene_id in ("1001", "1001_learned"):
+        registry.async_get_or_create(
+            "switch", DOMAIN, f"stateful_{scene_id}", config_entry=owner
+        )
+
+    reserved = await _async_reserved_scene_ids(
+        hass, mock_config_entry_hub, {"1001", "1001_learned"}
+    )
+    assert reserved == {"1001_learned"}
+
+    assert await hass.config_entries.async_setup(owner.entry_id)
+    await hass.async_block_till_done()
+    assert reserved <= {scene.id for scene in hass.data[DOMAIN][owner.entry_id].scenes}
